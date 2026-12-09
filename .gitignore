@@ -1,1 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Development
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Data and artifacts
 data/
+artifacts/
+runs/
+submissions/
+mlruns/
+mlartifacts/
+mlflow.db
+
+# Environment
+.env
