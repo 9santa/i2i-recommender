@@ -91,7 +91,10 @@ def predict_baseline(
     personal: pl.DataFrame | None = None,
     k: int = 100,
     batch_size: int = 10_000,
+    graphs: list[pl.DataFrame] | None = None,
 ) -> pl.DataFrame:
+
+    graphs = graphs or []
 
     columns = [
         "request_id",
@@ -118,6 +121,13 @@ def predict_baseline(
             .with_columns(pl.lit(0).alias("priority"))
         ]
 
+        for priority, graph in enumerate(reversed(graphs), start=1):
+            candidates.append(
+                batch.join(graph, on=["anchor_item_id", *SEGMENT], how="inner")
+                .select(columns)
+                .with_columns(pl.lit(priority).alias("priority"))
+            )
+
         if personal is not None:
             candidates.append(
                 batch.join(
@@ -126,7 +136,7 @@ def predict_baseline(
                     how="inner",
                 )
                 .select(columns)
-                .with_columns(pl.lit(1).alias("priority"))
+                .with_columns(pl.lit(len(graphs) + 1).alias("priority"))
             )
 
         ranked = (
