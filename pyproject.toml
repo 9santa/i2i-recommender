@@ -8,12 +8,19 @@ authors = [
 ]
 requires-python = ">=3.11"
 dependencies = [
+    "catboost>=1.2.10",
+    "faiss-cpu>=1.16.1",
+    "ipywidgets>=8.1.9",
     "matplotlib>=3.11.2",
     "numpy>=2.4.6",
     "pandas>=3.1.2",
     "polars>=2.2.0",
     "pyarrow>=26.0.1",
+    "rmm-cu13==26.2.0",
+    "scipy>=1.17.1",
     "seaborn>=0.13.2",
+    "implicit==0.7.3",
+    "librmm-cu13==26.2.0",
 ]
 
 [project.scripts]

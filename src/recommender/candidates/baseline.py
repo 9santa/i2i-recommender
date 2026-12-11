@@ -77,7 +77,15 @@ def build_personal(
             .mul((-(cutoff - pl.col("last_event_us")) / (3 * DAY_US)).exp())
             .alias("score")
         )
-        .select("user_id", "item_id", *SEGMENT, "score")
+        .select(
+            "user_id",
+            "item_id",
+            *SEGMENT,
+            "score",
+            "n_views",
+            "has_favorite",
+            "last_event_us",
+        )
         .sort(["score", "item_id"], descending=[True, False])
         .group_by("user_id", *SEGMENT, maintain_order=True)
         .head(200)
@@ -92,9 +100,16 @@ def predict_baseline(
     k: int = 100,
     batch_size: int = 10_000,
     graphs: list[pl.DataFrame] | None = None,
+    user_graphs: list[pl.DataFrame] | None = None,
 ) -> pl.DataFrame:
 
     graphs = graphs or []
+    user_graphs = user_graphs or []
+
+    # Every candidate source has its own join keys
+    graph_sources = [(graph, ["anchor_item_id", *SEGMENT]) for graph in graphs] + [
+        (graph, ["user_id", *SEGMENT]) for graph in user_graphs
+    ]
 
     columns = [
         "request_id",
@@ -121,9 +136,9 @@ def predict_baseline(
             .with_columns(pl.lit(0).alias("priority"))
         ]
 
-        for priority, graph in enumerate(reversed(graphs), start=1):
+        for priority, (graph, keys) in enumerate(reversed(graph_sources), start=1):
             candidates.append(
-                batch.join(graph, on=["anchor_item_id", *SEGMENT], how="inner")
+                batch.join(graph, on=keys, how="inner")
                 .select(columns)
                 .with_columns(pl.lit(priority).alias("priority"))
             )
@@ -136,7 +151,7 @@ def predict_baseline(
                     how="inner",
                 )
                 .select(columns)
-                .with_columns(pl.lit(len(graphs) + 1).alias("priority"))
+                .with_columns(pl.lit(len(graph_sources) + 1).alias("priority"))
             )
 
         ranked = (
