@@ -21,6 +21,7 @@ dependencies = [
     "seaborn>=0.13.2",
     "implicit==0.7.3",
     "librmm-cu13==26.2.0",
+    "gensim>=4.4.0",
 ]
 
 [project.scripts]
