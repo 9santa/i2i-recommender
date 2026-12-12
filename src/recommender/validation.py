@@ -65,7 +65,7 @@ def build_catalog(
         history.filter(pl.col(TIME) < cutoff)
         .group_by("item_id", *SEGMENT)
         .agg(
-            pl.col(TIME).max().alias("last_event_us"),
+            pl.col(TIME).max().alias("last_seen_us"),
             (recent & (pl.col("event_type") == "view")).sum().alias("views_7d"),
             (recent & (pl.col("event_type") == "favorite")).sum().alias("favorites_7d"),
             (recent & (pl.col("event_type") == "first_text_message"))
@@ -74,7 +74,7 @@ def build_catalog(
         )
         .collect(engine="streaming")
         .sort(
-            ["last_event_us", "microcat_id", "region_id"],
+            ["last_seen_us", "microcat_id", "region_id"],
             descending=[True, False, False],
         )
         .unique(subset="item_id", keep="first")

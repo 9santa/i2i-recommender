@@ -52,12 +52,12 @@ def build_seeds(
         # Collapse multiple interactions (view, fav, msg) with the same item
         .group_by(*USER_SEGMENT, "item_id")
         .agg(
-            pl.col(TIME).max().alias("last_event_us"),
+            pl.col(TIME).max().alias("last_seen_us"),
             (pl.col("event_type") == "favorite").any().alias("has_favorite"),
             (pl.col("event_type") == "first_text_message").any().alias("has_message"),
         )
         # Calc age of each item
-        .with_columns(((cutoff - pl.col("last_event_us")) / HOUR_US).alias("age_hours"))
+        .with_columns(((cutoff - pl.col("last_seen_us")) / HOUR_US).alias("age_hours"))
         # Recent items receive a higher weight.
         # Favorite and message indicate stronger interest.
         .with_columns(
@@ -72,7 +72,7 @@ def build_seeds(
             ).alias("seed_weight")
         )
         .sort(
-            ["last_event_us", "item_id"],
+            ["last_seen_us", "item_id"],
             descending=[True, False],
         )
         # Keep only the latest distinct items in each context

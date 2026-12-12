@@ -8,8 +8,13 @@ from recommender.ranking.dataset import FEATURES
 
 def make_pool(
     df: pl.DataFrame,
+    feature_cols: list[str] | None = None,
 ) -> Pool:
 
+    if feature_cols is None:
+        feature_cols = FEATURES
+
+    # Catboost requires rows of each group to be sorted
     df = df.sort("request_id")
 
     request_ids = df["request_id"].to_numpy()
@@ -20,15 +25,16 @@ def make_pool(
     group_ids[1:] = np.cumsum(request_ids[1:] != request_ids[:-1])
 
     return Pool(
-        data=df.select(FEATURES).to_numpy(),
+        data=df.select(feature_cols).to_numpy(),
         label=df["label"].to_numpy(),
         group_id=group_ids,
-        feature_names=FEATURES,
+        feature_names=feature_cols,
     )
 
 
 def train_ranker(
     train: pl.DataFrame,
+    feature_cols: list[str] | None = None,
 ) -> CatBoostRanker:
 
     # Keep groups containing both classes
@@ -51,7 +57,7 @@ def train_ranker(
         allow_writing_files=False,
     )
 
-    model.fit(make_pool(train))
+    model.fit(make_pool(train, feature_cols))
 
     return model
 
@@ -62,7 +68,8 @@ def predict_ranker(
     k: int = 100,
 ) -> pl.DataFrame:
 
-    scores = model.predict(features.select(FEATURES).to_numpy())
+    # Use exactly the feature schema used during training
+    scores = model.predict(features.select(model.feature_names_).to_numpy())
 
     return (
         features.select("request_id", "item_id")

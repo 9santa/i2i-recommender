@@ -50,7 +50,7 @@ def build_personal(
         .join(users.lazy(), on="user_id", how="semi")
         .group_by("user_id", "item_id")
         .agg(
-            pl.col(TIME).max().alias("last_event_us"),
+            pl.col(TIME).max().alias("last_seen_us"),
             (pl.col("event_type") == "view").sum().alias("n_views"),
             (pl.col("event_type") == "favorite").any().alias("has_favorite"),
         )
@@ -74,7 +74,7 @@ def build_personal(
                 + 2.0 * pl.col("has_favorite").cast(pl.Float64)
                 + 0.2 * pl.col("n_views").log1p()
             )
-            .mul((-(cutoff - pl.col("last_event_us")) / (3 * DAY_US)).exp())
+            .mul((-(cutoff - pl.col("last_seen_us")) / (3 * DAY_US)).exp())
             .alias("score")
         )
         .select(
@@ -84,7 +84,7 @@ def build_personal(
             "score",
             "n_views",
             "has_favorite",
-            "last_event_us",
+            "last_seen_us",
         )
         .sort(["score", "item_id"], descending=[True, False])
         .group_by("user_id", *SEGMENT, maintain_order=True)

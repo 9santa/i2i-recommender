@@ -10,14 +10,7 @@ SOURCE_NAMES = [
     "directed",
 ]
 
-FEATURES = [
-    feature
-    for source in SOURCE_NAMES
-    for feature in [
-        f"{source}_score",
-        f"{source}_rank",
-    ]
-] + [
+BASE_FEATURES = [
     "n_sources",
     "views_7d",
     "favorites_7d",
@@ -30,6 +23,27 @@ FEATURES = [
 ]
 
 
+def get_feature_names(
+    source_names: list[str],
+) -> list[str]:
+    """Build the feature schema for arbitrary sources."""
+
+    source_features = [
+        feature
+        for source in source_names
+        for feature in [
+            f"{source}_score",
+            f"{source}_rank",
+        ]
+    ]
+
+    return source_features + BASE_FEATURES
+
+
+# Retrieve the original feature schema for older experiments
+FEATURES = get_feature_names(SOURCE_NAMES)
+
+
 def build_features(
     requests: pl.DataFrame,
     catalog: pl.DataFrame,
@@ -40,6 +54,8 @@ def build_features(
     directed: pl.DataFrame,
     cutoff: int,
     batch_size: int = 5_000,
+    # (name, candidates, join_keys, candidate_limit)
+    extra_sources: list[tuple[str, pl.DataFrame, list[str], int]] | None = None,
 ) -> pl.DataFrame:
 
     sources = [
@@ -48,6 +64,16 @@ def build_features(
         ("covis", covis, ["anchor_item_id", *SEGMENT], 80),
         ("directed", directed, ["anchor_item_id", *SEGMENT], 30),
     ]
+
+    # Register additional retrieval models
+    sources.extend(extra_sources or [])
+
+    source_names = [name for name, _, _, _ in sources]
+
+    if len(source_names) != len(set(source_names)):
+        raise ValueError("Duplicate candidate source names")
+
+    feature_cols = get_feature_names(source_names)
 
     blocked = blocked.join(
         requests.select("user_id").unique(),
@@ -60,7 +86,7 @@ def build_features(
         "views_7d",
         "favorites_7d",
         "messages_7d",
-        ((cutoff - pl.col("last_event_us")) / HOUR_US).alias("item_last_seen_hours"),
+        ((cutoff - pl.col("last_seen_us")) / HOUR_US).alias("item_last_seen_hours"),
     )
 
     personal_features = personal.select(
@@ -68,7 +94,7 @@ def build_features(
         "item_id",
         pl.col("n_views").alias("user_item_views"),
         pl.col("has_favorite").cast(pl.UInt8).alias("user_item_favorite"),
-        ((cutoff - pl.col("last_event_us")) / HOUR_US).alias("user_item_age_hours"),
+        ((cutoff - pl.col("last_seen_us")) / HOUR_US).alias("user_item_age_hours"),
     )
 
     batches = []
@@ -118,7 +144,7 @@ def build_features(
         # Aggregate scores and ranks of every candidate source
         aggregations = [pl.col("source").n_unique().alias("n_sources")]
 
-        for name in SOURCE_NAMES:
+        for name in source_names:
             mask = pl.col("source") == name
 
             aggregations.extend(
@@ -158,7 +184,7 @@ def build_features(
             .select(
                 "request_id",
                 "item_id",
-                pl.col(FEATURES).cast(pl.Float32),
+                pl.col(feature_cols).cast(pl.Float32),
             )
         )
 
