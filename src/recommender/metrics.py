@@ -70,3 +70,29 @@ def evaluate(
         result["ndcg@10_all"] = float(ndcg.sum() / n_all_requests)
 
     return result
+
+
+def get_covered_targets(
+    target_context: pl.DataFrame,
+    candidates: pl.DataFrame | pl.LazyFrame,
+    keys: list[str],
+) -> pl.DataFrame:
+    """
+    Return relevant request-item pairs covered
+    by a particular candidate source.
+    """
+
+    if isinstance(candidates, pl.DataFrame):
+        candidates = candidates.lazy()
+
+    return (
+        target_context.lazy()
+        .join(
+            candidates.select(keys),
+            on=keys,
+            how="semi",
+        )
+        .select("request_id", "item_id")
+        .unique()
+        .collect(engine="streaming")
+    )
