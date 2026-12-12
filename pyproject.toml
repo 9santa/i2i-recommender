@@ -22,6 +22,7 @@ dependencies = [
     "implicit==0.7.3",
     "librmm-cu13==26.2.0",
     "gensim>=4.4.0",
+    "torch>=2.15.0",
 ]
 
 [project.scripts]
