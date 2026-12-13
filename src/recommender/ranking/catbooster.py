@@ -1,5 +1,8 @@
+from pathlib import Path
+
 import numpy as np
 import polars as pl
+import pyarrow.parquet as pq
 
 from catboost import CatBoostRanker, Pool
 
@@ -66,6 +69,7 @@ def predict_ranker(
     model: CatBoostRanker,
     features: pl.DataFrame,
     k: int = 100,
+    return_scores: bool = False,
 ) -> pl.DataFrame:
 
     # Use exactly the feature schema used during training
@@ -80,5 +84,70 @@ def predict_ranker(
         )
         .with_columns(pl.col("item_id").cum_count().over("request_id").alias("rank"))
         .filter(pl.col("rank") <= k)
-        .select("request_id", "item_id", "rank")
+        .select(
+            "request_id",
+            "item_id",
+            "rank",
+            *(["score"] if return_scores else []),
+        )
+    )
+
+
+def predict_ranker_parquet(
+    model: CatBoostRanker,
+    path: Path,
+    k: int = 100,
+    batch_size: int = 500_000,
+) -> pl.DataFrame:
+    """
+    Score parquet data in bounded-size batches.
+
+    A query may span multiple batches, so the
+    final Top-K is computed after merging the
+    local Top-K lists.
+    """
+
+    columns = [
+        "request_id",
+        "item_id",
+        *model.feature_names_,
+    ]
+
+    parquet = pq.ParquetFile(path)
+
+    parts = []
+
+    for batch in parquet.iter_batches(
+        batch_size=batch_size,
+        columns=columns,
+    ):
+        features = pl.from_arrow(batch)
+
+        predictions = predict_ranker(
+            model=model,
+            features=features,
+            k=k,
+            return_scores=True,
+        )
+
+        parts.append(predictions)
+
+    # Exact global Top-K, even if a request
+    # spans several parquet batches.
+    return (
+        pl.concat(parts)
+        .sort(
+            [
+                "request_id",
+                "score",
+                "item_id",
+            ],
+            descending=[
+                False,
+                True,
+                False,
+            ],
+        )
+        .with_columns(pl.col("item_id").cum_count().over("request_id").alias("rank"))
+        .filter(pl.col("rank") <= k)
     )

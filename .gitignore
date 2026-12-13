@@ -21,6 +21,7 @@ submissions/
 mlruns/
 mlartifacts/
 mlflow.db
+models/
 
 # Environment
 .env

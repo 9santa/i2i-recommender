@@ -1,0 +1,5 @@
+# Общие параметры для обеих моделей, обучения, проверки и поиска.
+batch_size = 512
+max_scores = 3000000
+precision = "auto"
+prefetch = false

@@ -58,6 +58,7 @@ class Segment:
     repeats: list[list[tuple[int, tuple[float, float, float]]]]
     excluded: list[list[int]]
     targets: list[list[int]]
+    tokens: np.ndarray | None = None
 
 
 def prepare_segments(
@@ -68,6 +69,7 @@ def prepare_segments(
     cutoff: int,
     factors: ALSFactors,
     targets: pl.DataFrame | None = None,
+    sequential: bool = False,
 ) -> list[Segment]:
     """Assemble per-segment inputs using the catalog and history available at cutoff."""
     requests = requests.drop_nulls(SEGMENT)
@@ -77,6 +79,11 @@ def prepare_segments(
     catalog = catalog.join(requests.select(SEGMENT).unique(), on=SEGMENT, how="semi")
 
     inputs, _ = build_query_inputs(history, requests, factors, cutoff)
+    tokens = None
+    if sequential:
+        from .contact_sasrec import sequence_inputs
+
+        tokens = sequence_inputs(history, requests, factors, cutoff)
     requests_by_segment = requests.with_row_index("_row").partition_by(
         SEGMENT, as_dict=True
     )
@@ -147,21 +154,43 @@ def prepare_segments(
                 repeats,
                 excluded,
                 positives,
+                tokens[req["_row"].to_numpy()] if sequential else None,
             )
         )
     return segments
 
 
-def _batches(order, batch_size, catalog_size):
+DEFAULT_BATCH_SIZE = 128
+DEFAULT_MAX_SCORES = 3_000_000
+
+
+def _batches(order, batch_size, catalog_size, max_scores=DEFAULT_MAX_SCORES):
     # Bound the largest score matrix independently of the segment size.
-    size = max(1, min(batch_size, 3_000_000 // catalog_size))
+    size = max(1, min(batch_size, max_scores // catalog_size))
     for start in range(0, len(order), size):
         yield order[start : start + size]
 
 
+def _copy(data, device, dtype=None):
+    return torch.as_tensor(data, dtype=dtype).to(device, non_blocking=True)
+
+
+def _check_finite(value, message):
+    if value.is_cuda:
+        torch._assert_async(torch.isfinite(value), message)
+    elif not torch.isfinite(value):
+        raise RuntimeError(message)
+
+
 def _scores(model, segment, rows, item_embeddings, device):
-    queries = torch.as_tensor(segment.query_inputs[rows], device=device)
-    scores = model.encode_query(queries) @ item_embeddings.T
+    queries = _copy(segment.query_inputs[rows], device)
+    if hasattr(model, "encode_sequence"):
+        if segment.tokens is None:
+            raise ValueError("ContactSASRec requires sequential=True")
+        encoded = model.encode_sequence(queries, _copy(segment.tokens[rows], device))
+    else:
+        encoded = model.encode_query(queries)
+    scores = (encoded @ item_embeddings.T).float()
     r, c, features = [], [], []
     excluded_rows, excluded_cols = [], []
     for row, index in enumerate(rows):
@@ -172,27 +201,44 @@ def _scores(model, segment, rows, item_embeddings, device):
         excluded_rows.extend([row] * len(segment.excluded[index]))
         excluded_cols.extend(segment.excluded[index])
     if r:
-        scores[r, c] += model.score_repeats(torch.tensor(features, device=device))
+        r, c = _copy(r, device), _copy(c, device)
+        scores[r, c] += model.score_repeats(
+            _copy(features, device, torch.float32)
+        ).float()
     if excluded_rows:
-        scores[excluded_rows, excluded_cols] = -torch.inf
+        scores[_copy(excluded_rows, device), _copy(excluded_cols, device)] = -torch.inf
     return scores
 
 
-def train_catalog_epoch(model, segments, optimizer, rng, batch_size=128) -> float:
+def train_catalog_epoch(
+    model,
+    segments,
+    optimizer,
+    rng,
+    batch_size=DEFAULT_BATCH_SIZE,
+    *,
+    max_scores=DEFAULT_MAX_SCORES,
+    bf16=False,
+) -> float:
     """Cross-entropy against every eligible item, with equal mass on each positive."""
     model.train()
     device = next(model.parameters()).device
-    total, examples = 0.0, 0
+    total, examples = torch.zeros((), device=device), 0
     for index in rng.permutation(len(segments)):
         segment = segments[index]
-        vectors = torch.as_tensor(segment.item_vectors, device=device)
-        features = torch.as_tensor(segment.item_features, device=device)
+        vectors = _copy(segment.item_vectors, device)
+        features = _copy(segment.item_features, device)
         for rows in _batches(
-            rng.permutation(len(segment.query_inputs)), batch_size, len(vectors)
+            rng.permutation(len(segment.query_inputs)),
+            batch_size,
+            len(vectors),
+            max_scores,
         ):
-            scores = _scores(
-                model, segment, rows, model.encode_items(vectors, features), device
-            )
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=bf16):
+                scores = _scores(
+                    model, segment, rows, model.encode_items(vectors, features), device
+                )
+            # FP32 for the full-catalog reduction even with BF16 matmul.
             r, c, weights = [], [], []
             for row, index in enumerate(rows):
                 targets = segment.targets[index]
@@ -201,34 +247,43 @@ def train_catalog_epoch(model, segments, optimizer, rng, batch_size=128) -> floa
                 weights.extend([1 / len(targets)] * len(targets))
             loss = (
                 scores.logsumexp(1).sum()
-                - (scores[r, c] * scores.new_tensor(weights)).sum()
+                - (
+                    scores[_copy(r, device), _copy(c, device)]
+                    * _copy(weights, device, torch.float32)
+                ).sum()
             ) / len(rows)
-            if not torch.isfinite(loss):
-                raise RuntimeError("Non-finite catalog loss")
+            _check_finite(loss, "Non-finite catalog loss")
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            _check_finite(norm, "Non-finite gradient norm")
             optimizer.step()
-            total += loss.item() * len(rows)
+            total.add_(loss.detach(), alpha=len(rows))
             examples += len(rows)
     if not examples:
         raise ValueError("No catalog training examples")
-    return total / examples
+    return total.item() / examples
 
 
 @torch.inference_mode()
 def retrieve_catalog_batches(
-    model, segments, k=100, batch_size=128
+    model,
+    segments,
+    k=100,
+    batch_size=DEFAULT_BATCH_SIZE,
+    *,
+    max_scores=DEFAULT_MAX_SCORES,
 ) -> Iterator[pl.DataFrame]:
     """Yield exact top-k batches from the same score and eligibility rules as training."""
     model.eval()
     device = next(model.parameters()).device
     for segment in segments:
         items = model.encode_items(
-            torch.as_tensor(segment.item_vectors, device=device),
-            torch.as_tensor(segment.item_features, device=device),
+            _copy(segment.item_vectors, device),
+            _copy(segment.item_features, device),
         )
         for rows in _batches(
-            np.arange(len(segment.query_inputs)), batch_size, len(items)
+            np.arange(len(segment.query_inputs)), batch_size, len(items), max_scores
         ):
             scores = _scores(model, segment, rows, items, device)
             values, positions = scores.topk(min(k, len(items)), dim=1)

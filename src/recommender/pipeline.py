@@ -37,6 +37,7 @@ def build_ranking_features(
     cutoff: int,
     work_dir: Path,
     batch_size: int = 4096,
+    additional_sources: list[tuple[str, pl.DataFrame, list[str], int]] | None = None,
 ) -> pl.DataFrame:
     """
     Build features from all retrieval sources.
@@ -206,6 +207,9 @@ def build_ranking_features(
         ("multi_als", multi_als, u2i_keys, 60),
         ("multi_item2vec", multi_item2vec, u2i_keys, 40),
     ]
+
+    # Register external request-level retrievers.
+    extra_sources.extend(additional_sources or [])
 
     # 7. Merge candidates and construct ranker features.
     features = build_features(
