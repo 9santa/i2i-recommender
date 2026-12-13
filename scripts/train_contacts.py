@@ -237,7 +237,12 @@ def run(args, cache):
         with (root / name / "metrics.jsonl").open("a") as out:
             print(json.dumps(row), file=out)
 
-    days = list(range(-2 - args.train_days, -2))
+    days = list(
+        range(
+            args.val_day - args.train_days,
+            args.val_day,
+        )
+    )
     for name in names:
         (root / name / "metrics.jsonl").write_text("")
         (root / name / "config.json").write_text(
