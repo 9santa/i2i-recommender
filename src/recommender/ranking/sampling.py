@@ -116,3 +116,62 @@ def sample_ranking_dataset(
         )
         .collect(engine="streaming")
     )
+
+
+def sample_query_groups(
+    path: Path,
+    feature_cols: list[str],
+    max_rows: int = 3_000_000,
+    seed: int = 42,
+) -> pl.DataFrame:
+    """
+    Sample complete query groups under a row budget.
+
+    All candidates belonging to selected queries are retainted.
+    """
+
+    dataset = pl.scan_parquet(path)
+
+    # Compute group sizes without loading model features.
+    groups = (
+        dataset.group_by("request_id")
+        .agg(
+            pl.len().alias("n_rows"),
+            pl.col("label").sum().alias("n_positive"),
+        )
+        .filter((pl.col("n_positive") > 0) & (pl.col("n_positive") < pl.col("n_rows")))
+        .collect(engine="streaming")
+    )
+
+    # Randomly order query groups.
+    selected_groups = (
+        groups.with_columns(pl.col("request_id").hash(seed=seed).alias("_random_key"))
+        .sort(
+            "_random_key",
+            "request_id",
+        )
+        .with_columns(
+            pl.col("n_rows").cast(pl.UInt64).cum_sum().alias("_cumulative_rows")
+        )
+        .filter(pl.col("_cumulative_rows") <= max_rows)
+    )
+
+    print(f"Selected queries: {selected_groups.height:,} / {groups.height:,}")
+
+    print(f"Selected rows: {selected_groups['n_rows'].sum():,}")
+
+    # Keep every candidate of each selected query.
+    return (
+        dataset.join(
+            selected_groups.select("request_id").lazy(),
+            on="request_id",
+            how="semi",
+        )
+        .select(
+            "request_id",
+            "item_id",
+            "label",
+            *feature_cols,
+        )
+        .collect(engine="streaming")
+    )

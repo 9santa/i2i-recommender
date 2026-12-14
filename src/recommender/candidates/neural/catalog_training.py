@@ -160,7 +160,7 @@ def prepare_segments(
     return segments
 
 
-DEFAULT_BATCH_SIZE = 128
+DEFAULT_BATCH_SIZE = 4096
 DEFAULT_MAX_SCORES = 3_000_000
 
 
