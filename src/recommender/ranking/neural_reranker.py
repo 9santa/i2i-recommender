@@ -1,9 +1,11 @@
 """Small, query-grouped neural reranker for the L2 top-k shortlist."""
 
 from dataclasses import dataclass
+from dis import disco
 from pathlib import Path
 
 import numpy as np
+from pandas.core.common import dis
 import polars as pl
 import torch
 from torch import nn
@@ -318,6 +320,85 @@ def listwise_loss(
     return -(target * log_probs).sum(dim=-1).mean()
 
 
+def lambda_ndcg_loss(
+    scores: torch.Tensor,
+    labels: torch.Tensor,
+    mask: torch.Tensor,
+    n_targets: torch.Tensor,
+    k: int = 10,
+) -> torch.Tensor:
+    """
+    RankNet pairwise loss weighted by the
+    absolute change in NDCG@k after swapping items.
+    """
+
+    # Ranking positions and LambdaRank weights
+    # are not differentiable.
+    with torch.no_grad():
+        masked_scores = scores.masked_fill(~mask, -torch.inf)
+
+        # Sort candidates by current predicted scores
+        order = torch.argsort(
+            masked_scores,
+            dim=-1,
+            descending=True,
+            stable=True,
+        )
+
+        # Convert sorting indices into candidate ranks
+        positions = torch.empty_like(order)
+
+        rank_indices = torch.arange(
+            scores.size(1),
+            device=scores.device,
+        ).expand_as(order)
+
+        positions.scatter_(
+            dim=1,
+            index=order,
+            src=rank_indices,
+        )
+
+        # DCG discount for each ranking position
+        discounts = torch.where(
+            (positions < k) & mask,
+            1.0 / torch.log2(positions.float() + 2.0),
+            0.0,
+        )
+
+        # Compute IDCG from ALL eligible targets,
+        # including those absent from the L2 shortlist
+        ideal_positions = torch.arange(k, device=scores.device)
+
+        ideal_discounts = 1.0 / torch.log2(ideal_positions.float() + 2.0)
+
+        idcg = (
+            (ideal_discounts[None, :] * (ideal_positions[None, :] < n_targets[:, None]))
+            .sum(dim=-1)
+            .clamp_min(1e-8)
+        )
+
+        # Only positive-negative pairs are useful
+        positive = (labels == 1) & mask
+        negative = (labels == 0) & mask
+
+        pair_mask = positive.unsqueeze(2) & negative.unsqueeze(1)
+
+        # Absolute change in NDCG after swapping
+        # two candidates with different relevance
+        weights = (discounts.unsqueeze(2) - discounts.unsqueeze(1)).abs()
+
+        weights = (weights / idcg[:, None, None]) * pair_mask
+
+    # RankNet loss: penalize negative items scoring above positives
+    score_diff = scores.unsqueeze(2) - scores.unsqueeze(1)
+
+    pair_loss = F.softplus(-score_diff)
+
+    # Normalize by total weight for stable gradients
+    return (pair_loss * weights).sum() / weights.sum().clamp_min(1e-8)
+
+
 def train_epoch(
     model: ResidualMLPRanker,
     data: RankingData,
@@ -325,6 +406,7 @@ def train_epoch(
     rng: np.random.Generator,
     device: torch.device,
     batch_size: int = 128,
+    objective: str = "listwise",
 ) -> float:
     """Shuffle queries, not individual candidate rows."""
 
@@ -341,11 +423,24 @@ def train_epoch(
 
         scores = model(batch["x"])
 
-        loss = listwise_loss(
-            scores,
-            batch["labels"],
-            batch["mask"],
-        )
+        if objective == "listwise":
+            loss = listwise_loss(
+                scores,
+                batch["labels"],
+                batch["mask"],
+            )
+
+        elif objective == "lambda_ndcg":
+            loss = lambda_ndcg_loss(
+                scores,
+                batch["labels"],
+                batch["mask"],
+                batch["n_targets"],
+                k=10,
+            )
+
+        else:
+            raise ValueError("Unknown objective:", objective)
 
         loss.backward()
 
